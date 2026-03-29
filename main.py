@@ -49,8 +49,16 @@ def init_subagent_workspace(name: str, description: str):
 # State
 # ---------------------------------------------------------------------------
 
-MODELS = ["sonnet", "opus", "haiku"]
-MODEL_LABELS = {"sonnet": "⚡ sonnet", "opus": "🧠 opus", "haiku": "🪶 haiku"}
+MODELS = ["sonnet", "opus", "haiku", "local"]
+MODEL_LABELS = {"sonnet": "⚡ sonnet", "opus": "🧠 opus", "haiku": "🪶 haiku", "local": "🏠 local"}
+
+LOCAL_MODEL_ENV = {
+    "ANTHROPIC_BASE_URL": "http://127.0.0.1:8080",
+    "ANTHROPIC_AUTH_TOKEN": "apikey",
+    "ANTHROPIC_MODEL": "Qwen3.5",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "CLAUDE_CODE_USE_BEDROCK": "0",
+}
 
 
 @dataclass
@@ -188,7 +196,11 @@ def make_options(agent: str, state: ChatState) -> ClaudeAgentOptions:
         kwargs["sandbox"] = SUBAGENT_SANDBOX
         sa = next((s for s in state.subagents if s.name == agent), None)
         if sa:
-            kwargs["model"] = sa.model
+            if sa.model == "local":
+                kwargs["model"] = "Qwen3.5"
+                kwargs["env"] = LOCAL_MODEL_ENV
+            else:
+                kwargs["model"] = sa.model
     # Resume previous session on restart
     if agent in state.sessions:
         kwargs["resume"] = state.sessions[agent]
