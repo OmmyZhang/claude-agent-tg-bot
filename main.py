@@ -74,7 +74,9 @@ class ChatState:
     sessions: dict[str, str] = field(default_factory=dict)  # agent -> session_id (for restart recovery)
     subagents: list[Subagent] = field(default_factory=list)
     pending: dict = field(default_factory=dict)
-    context_tokens: dict[str, int] = field(default_factory=dict)  # agent -> last input_tokens
+    context_tokens: dict[str, int] = field(default_factory=dict)  # agent -> last input_tokens (current context)
+    total_tokens: dict[str, int] = field(default_factory=dict)  # agent -> cumulative total tokens
+    total_cost: dict[str, float] = field(default_factory=dict)  # agent -> cumulative cost USD
 
 
 chat_states: defaultdict[int, ChatState] = defaultdict(ChatState)
@@ -92,6 +94,8 @@ async def save_state():
             "sessions": state.sessions,
             "subagents": [{"name": s.name, "description": s.description, "model": s.model} for s in state.subagents],
             "context_tokens": state.context_tokens,
+            "total_tokens": state.total_tokens,
+            "total_cost": state.total_cost,
         }
     await asyncio.to_thread(
         lambda: open(STATE_FILE, "w").write(json.dumps(data, indent=2))
@@ -109,6 +113,8 @@ def load_state():
             sessions=s.get("sessions", {}),
             subagents=[Subagent(**sa) for sa in s.get("subagents", [])],
             context_tokens=s.get("context_tokens", {}),
+            total_tokens=s.get("total_tokens", {}),
+            total_cost=s.get("total_cost", {}),
         )
 
 
@@ -192,8 +198,15 @@ def subagents_keyboard(state: ChatState) -> dict:
     rows = []
     for sa in state.subagents[::-1]:
         label = f"{'▶ ' if sa.name == state.current else ''}{sa.name} [{sa.model}]"
+        parts = []
         if sa.name in state.context_tokens:
-            label += f" ({fmt_tokens(state.context_tokens[sa.name])})"
+            parts.append(fmt_tokens(state.context_tokens[sa.name]))
+        if sa.name in state.total_tokens:
+            parts.append(f"Σ{fmt_tokens(state.total_tokens[sa.name])}")
+        if sa.name in state.total_cost:
+            parts.append(f"${state.total_cost[sa.name]:.2f}")
+        if parts:
+            label += f" ({' | '.join(parts)})"
         rows.append([{"text": label, "callback_data": f"sub:{sa.name}"}])
         rows.append([
             *[{"text": m, "callback_data": f"model:{sa.name}:{m}"} for m in MODELS],
@@ -302,12 +315,16 @@ async def run_agent(chat_id: int, text: str, state: ChatState):
             elif isinstance(msg, ResultMessage):
                 result = msg.result
                 if msg.usage:
-                    total = (
+                    ctx = (
                         msg.usage.get("input_tokens", 0)
                         + msg.usage.get("cache_read_input_tokens", 0)
                         + msg.usage.get("cache_creation_input_tokens", 0)
                     )
-                    state.context_tokens[agent] = total
+                    out = msg.usage.get("output_tokens", 0)
+                    state.context_tokens[agent] = ctx
+                    state.total_tokens[agent] = state.total_tokens.get(agent, 0) + ctx + out
+                if msg.total_cost_usd is not None:
+                    state.total_cost[agent] = state.total_cost.get(agent, 0) + msg.total_cost_usd
         return result
 
     # Keep typing indicator alive alongside status updates
@@ -378,6 +395,8 @@ async def webhook(request: Request):
             state.subagents = [s for s in state.subagents if s.name != name]
             state.sessions.pop(name, None)
             state.context_tokens.pop(name, None)
+            state.total_tokens.pop(name, None)
+            state.total_cost.pop(name, None)
             await close_client(chat_id, name)
             was_current = state.current == name
             if was_current:
