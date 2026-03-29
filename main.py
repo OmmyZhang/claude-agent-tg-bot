@@ -10,7 +10,7 @@ from dotenv import load_dotenv
 from fastapi import FastAPI, Request
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKClient, ResultMessage, SystemMessage
-from claude_agent_sdk.types import SandboxSettings
+from claude_agent_sdk.types import AssistantMessage, SandboxSettings, ToolUseBlock
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO)
@@ -128,12 +128,21 @@ async def tg(method: str, **kwargs):
     return resp.json()
 
 
-async def send(chat_id: int, text: str, reply_markup=None):
+async def send(chat_id: int, text: str, reply_markup=None) -> int | None:
+    """Send a message and return the message_id of the first chunk."""
+    msg_id = None
     for i in range(0, len(text), 4096):
         kwargs: dict = {"chat_id": chat_id, "text": text[i : i + 4096]}
         if reply_markup and i == 0:
             kwargs["reply_markup"] = reply_markup
-        await tg("sendMessage", **kwargs)
+        resp = await tg("sendMessage", **kwargs)
+        if msg_id is None and resp.get("result"):
+            msg_id = resp["result"]["message_id"]
+    return msg_id
+
+
+async def edit_msg(chat_id: int, message_id: int, text: str):
+    await tg("editMessageText", chat_id=chat_id, message_id=message_id, text=text[:4096])
 
 
 async def typing(chat_id: int):
@@ -152,6 +161,27 @@ async def typing_loop(chat_id: int, stop: asyncio.Event):
 
 async def answer_cb(callback_id: str, text: str = ""):
     await tg("answerCallbackQuery", callback_query_id=callback_id, text=text)
+
+
+def fmt_tool(block: ToolUseBlock) -> str:
+    name = block.name
+    inp = block.input
+    if name == "Read":
+        return f"📖 Read {inp.get('file_path', '')}"
+    if name == "Write":
+        return f"✏️ Write {inp.get('file_path', '')}"
+    if name == "Edit":
+        return f"✏️ Edit {inp.get('file_path', '')}"
+    if name == "Bash":
+        cmd = inp.get("command", "")
+        if len(cmd) > 60:
+            cmd = cmd[:57] + "..."
+        return f"💻 $ {cmd}"
+    if name == "Glob":
+        return f"🔍 Glob {inp.get('pattern', '')}"
+    if name == "Grep":
+        return f"🔍 Grep {inp.get('pattern', '')}"
+    return f"🔧 {name}"
 
 
 def fmt_tokens(n: int) -> str:
@@ -238,6 +268,24 @@ async def run_agent(chat_id: int, text: str, state: ChatState):
         await send(chat_id, "⚠️ Subagent not found. Use /exit to return to main.")
         return
 
+    status_id: int | None = None
+    tools_log: list[str] = []
+
+    async def update_status(line: str | None = None):
+        nonlocal status_id
+        if line:
+            tools_log.append(line)
+        status = "⏳ Thinking..."
+        if tools_log:
+            status = "\n".join(tools_log[-10:])  # show last 10 tools
+        if status_id is None:
+            status_id = await send(chat_id, status)
+        else:
+            try:
+                await edit_msg(chat_id, status_id, status)
+            except Exception:
+                pass
+
     async def _query(client: ClaudeSDKClient) -> str:
         await client.query(text)
         result = ""
@@ -247,6 +295,10 @@ async def run_agent(chat_id: int, text: str, state: ChatState):
                 if session_id and agent not in state.sessions:
                     state.sessions[agent] = session_id
                     await save_state()
+            elif isinstance(msg, AssistantMessage):
+                for block in msg.content:
+                    if isinstance(block, ToolUseBlock):
+                        await update_status(fmt_tool(block))
             elif isinstance(msg, ResultMessage):
                 result = msg.result
                 if msg.usage:
@@ -258,9 +310,11 @@ async def run_agent(chat_id: int, text: str, state: ChatState):
                     state.context_tokens[agent] = total
         return result
 
+    # Keep typing indicator alive alongside status updates
     stop = asyncio.Event()
     asyncio.create_task(typing_loop(chat_id, stop))
     try:
+        await update_status()
         try:
             client = await get_client(chat_id, state)
             result = await _query(client)
